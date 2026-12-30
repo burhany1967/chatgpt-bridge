@@ -27,9 +27,9 @@ export class Session extends DurableObject<Env> {
   #fail(e: unknown): Response { if (e instanceof BridgeError) return json({ error: e.code, message: e.message, retryAt: e.retryAt }, 502); console.error('[bridge]', e instanceof Error ? e.name : 'error'); return json({ error: 'internal', message: 'Unexpected error.' }, 500); }
   /** NDJSON: {"t":"text"}… then {"done":true} or {"error":…}. */
   #ask(g: Record<string, unknown>, signal: AbortSignal): Response {
-    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>(), w = writable.getWriter(), e = new TextEncoder(), yaz = (o: unknown) => w.write(e.encode(JSON.stringify(o) + '\n')).catch(() => {});
-    this.ctx.waitUntil(this.#b.ask({ instructions: String(g.instructions ?? ''), input: String(g.input ?? ''), signal: AbortSignal.any([signal, AbortSignal.timeout(170_000)]) }, (t) => { void yaz({ t }); })
-      .then(() => yaz({ done: true }), (h) => yaz(h instanceof BridgeError ? { error: h.code, message: h.message, retryAt: h.retryAt } : { error: 'network', message: 'The request was interrupted.' })).finally(() => w.close().catch(() => {})));
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>(), w = writable.getWriter(), e = new TextEncoder(), ac = new AbortController(), t0 = Date.now(), timer = setTimeout(() => ac.abort(new Error('timeout')), 170_000), log = (k: string) => console.log('[ask]', k, Date.now() - t0, 'ms'), yaz = (o: unknown) => w.write(e.encode(JSON.stringify(o) + '\n')).catch(() => {});
+    this.ctx.waitUntil(this.#b.ask({ instructions: String(g.instructions ?? ''), input: String(g.input ?? ''), signal: AbortSignal.any([signal, ac.signal]) }, (t) => { void yaz({ t }); })
+      .then(() => { log('ok'); return yaz({ done: true }); }, (h) => { log(h instanceof BridgeError ? h.code : 'interrupted'); return yaz(h instanceof BridgeError ? { error: h.code, message: h.message, retryAt: h.retryAt } : { error: 'network', message: 'The request was interrupted.' }); }).finally(() => { clearTimeout(timer); return w.close().catch(() => {}); }));
     return new Response(readable, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } });
   }
 }
