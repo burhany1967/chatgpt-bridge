@@ -1,0 +1,23 @@
+{
+  "name": "chatgpt-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Self-hosted, single-user bridge that lets your own app use your own ChatGPT plan through Sign in with ChatGPT.",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run typecheck && npm test",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261227.1",
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.177.0"
+  }
+}
