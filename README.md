@@ -40,3 +40,7 @@ verifier that stays in the Worker. Treat the address as a secret until sign-in h
 ## License
 
 MIT
+
+## Automatic model choice
+
+Leave the model unset and send `level: "fast" | "balanced" | "strong"` with each request. The bridge picks a model that your account lists and a matching `reasoning.effort`. If OpenAI refuses the effort value, the bridge remembers that and continues without it. The first line of every answer names the model that was really used. `history` (earlier turns) and `attachments` (images, PDFs) are optional.

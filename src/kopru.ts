@@ -13,7 +13,14 @@ export interface Store { get<T>(k: string): Promise<T | undefined>; put(k: strin
 export class BridgeError extends Error { readonly code: string; readonly retryAt: number; constructor(code: string, message: string, retryAt = 0) { super(message); this.code = code; this.retryAt = retryAt; } }
 interface Pending { state: string; nonce: string; verifier: string; until: number }
 interface Session { access: string; refresh: string; idToken: string; exp: number; earliest: number; scope: string; sub: string; email: string }
-export interface Status { connected: boolean; planUsage: boolean; email: string; model: string; models: { slug: string; name: string }[]; problem: string }
+export type Level = 'fast' | 'balanced' | 'strong';
+export interface Model { slug: string; name: string; /** Only when the account's model list says so. */ efforts?: string[] }
+export interface Turn { role: 'user' | 'assistant'; text: string }
+/** Images and PDFs, base64 encoded. */
+export interface Attachment { name: string; type: string; data: string }
+export interface Ask { instructions: string; input: string; history?: Turn[]; attachments?: Attachment[]; level?: Level; signal?: AbortSignal }
+const EFFORT = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export interface Status { connected: boolean; planUsage: boolean; email: string; model: string; /** The model is picked per request. */ auto: boolean; models: Model[]; problem: string }
 
 const b64 = (b: ArrayBuffer | Uint8Array): string => btoa(String.fromCharCode(...new Uint8Array(b as ArrayBuffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
@@ -89,10 +96,25 @@ export class Bridge {
   }
   /** Call at least every few weeks: an unused refresh token expires after 30 days. */
   async keepAlive(): Promise<void> { if (await this.#s.get('session')) await this.#live(true); }
-  async models(fresh = false): Promise<Status['models']> {
-    const c = await this.#s.get<Status['models']>('models'); if (c && !fresh) return c;
-    const r = await this.#call('/models', { method: 'GET' }); if (!r.ok) throw await this.#error(r);
-    const g: any = await r.json().catch(() => ({})), l = (Array.isArray(g.models) ? g.models : []).filter((m: any) => m?.visibility === 'list' && typeof m.slug === 'string').map((m: any) => ({ slug: m.slug, name: String(m.display_name ?? m.slug) })); await this.#s.put('models', l); return l;
+  /** The list is account specific. It is refreshed at most once a day; a stale list is kept if the refresh fails. */
+  async models(fresh = false): Promise<Model[]> {
+    const c = await this.#s.get<Model[]>('models'), at = (await this.#s.get<number>('modelsAt')) ?? 0; if (c && !fresh && this.#now() - at < 24 * 60 * MIN) return c;
+    try {
+      const r = await this.#call('/models', { method: 'GET' }); if (!r.ok) throw await this.#error(r);
+      const g: any = await r.json().catch(() => ({})), l = (Array.isArray(g.models) ? g.models : []).filter((m: any) => m?.visibility === 'list' && typeof m.slug === 'string').map((m: any): Model => {
+        const e = (Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : []).map((x: any) => String(x?.effort ?? x)).filter((x: string) => EFFORT.includes(x));
+        return { slug: m.slug, name: String(m.display_name ?? m.slug), ...(e.length ? { efforts: e } : {}) }; });
+      await this.#s.put('models', l); await this.#s.put('modelsAt', this.#now()); return l;
+    } catch (e) { if (c?.length && !fresh) return c; throw e; }
+  }
+  /** Level → model and effort. Only models the account lists and effort values the Responses API documents. */
+  async choose(level: Level, not: readonly string[] = []): Promise<{ model: Model; effort: string }> {
+    const l = (await this.models()).filter((m) => !not.includes(m.slug)), sel = await this.#s.get<string>('model'), fixed = l.find((m) => m.slug === sel), cls = (m: Model): Level => { const n = m.slug + ' ' + m.name; return /luna|mini|nano|instant|flash|lite/i.test(n) ? 'fast' : /astra|thinking|max/i.test(n) ? 'strong' : 'balanced'; };
+    const order: Level[] = level === 'fast' ? ['fast', 'balanced', 'strong'] : level === 'strong' ? ['strong', 'balanced', 'fast'] : ['balanced', 'strong', 'fast'], usable = l.filter((m) => !/\bpro\b/i.test(m.slug + ' ' + m.name));
+    const model = fixed ?? order.map((c) => usable.find((m) => cls(m) === c)).find(Boolean) ?? l[0]; if (!model) throw new BridgeError('request', 'No model is available for this account.');
+    const want = { fast: 'low', balanced: 'medium', strong: 'high' }[level]; if (await this.#s.get('noEffort:' + model.slug)) return { model, effort: '' };
+    if (!model.efforts || model.efforts.includes(want)) return { model, effort: want };
+    const w = EFFORT.indexOf(want); return { model, effort: [...model.efforts].sort((a, b) => Math.abs(EFFORT.indexOf(a) - w) - Math.abs(EFFORT.indexOf(b) - w))[0]! };
   }
   async #call(path: string, i: RequestInit): Promise<Response> {
     const go = async (s: Session) => this.#fetch(API + path, { ...i, redirect: 'manual', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + s.access } }).catch((e) => { i.signal?.throwIfAborted(); throw e instanceof BridgeError ? e : new BridgeError('network', 'OpenAI could not be reached.'); });
@@ -105,15 +127,24 @@ export class Bridge {
     if (status === 401 || status === 403) return new BridgeError('forbidden', `OpenAI refused the request (${status}${/^[\w.-]{1,60}$/.test(code) ? ', ' + code : ''}).`);
     return new BridgeError(status >= 500 || status === 0 ? 'network' : 'request', `OpenAI could not complete the request (${/^[\w.-]{1,60}$/.test(code) ? code : status}).`);
   }
-  async setModel(slug: string): Promise<Status> { if (!(await this.models()).some((m) => m.slug === slug)) throw new BridgeError('request', 'Unknown model.'); await this.#s.put('model', slug); return this.status(); }
+  /** An empty slug means automatic. */
+  async setModel(slug: string): Promise<Status> { if (!slug) { await this.#s.delete('model'); return this.status(); } if (!(await this.models()).some((m) => m.slug === slug)) throw new BridgeError('request', 'Unknown model.'); await this.#s.put('model', slug); return this.status(); }
   async status(): Promise<Status> {
     const s = await this.#open<Session>('session'), m = (await this.#s.get<Status['models']>('models')) ?? [], sel = await this.#s.get<string>('model');
-    return { connected: !!s, planUsage: this.#plan(s), email: s?.email ?? '', model: m.find((x) => x.slug === sel)?.slug ?? m[0]?.slug ?? '', models: m, problem: (await this.#s.get<string>('problem')) ?? '' };
+    return { connected: !!s, planUsage: this.#plan(s), email: s?.email ?? '', model: m.find((x) => x.slug === sel)?.slug ?? '', auto: !m.some((x) => x.slug === sel), models: m, problem: (await this.#s.get<string>('problem')) ?? '' };
   }
   /** Streams plain text. Resolves only if OpenAI reported `response.completed`. */
-  async ask(i: { instructions: string; input: string; signal?: AbortSignal }, onText: (t: string) => void): Promise<string> {
-    const model = (await this.status()).model || (await this.models(true))[0]?.slug; if (!model) throw new BridgeError('request', 'No model is available for this account.');
-    const r = await this.#call('/responses', { method: 'POST', ...(i.signal ? { signal: i.signal } : {}), body: JSON.stringify({ model, instructions: i.instructions, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: i.input }] }], store: false, stream: true }) }); if (!r.ok || !r.body) throw await this.#error(r);
+  async ask(i: Ask, onText: (t: string) => void, onModel: (m: { model: string; name: string; effort: string }) => void = () => {}): Promise<string> {
+    const files = (i.attachments ?? []).map((a) => a.type.startsWith('image/') ? { type: 'input_image', image_url: `data:${a.type};base64,${a.data}` } : { type: 'input_file', filename: a.name, file_data: `data:${a.type};base64,${a.data}` });
+    const input = [...(i.history ?? []).map((t) => ({ role: t.role, content: t.text })), { type: 'message', role: 'user', content: [...files, { type: 'input_text', text: i.input }] }];
+    const go = async (c: { model: Model; effort: string }): Promise<Response> => this.#call('/responses', { method: 'POST', ...(i.signal ? { signal: i.signal } : {}), body: JSON.stringify({ model: c.model.slug, instructions: i.instructions, input, store: false, stream: true, ...(c.effort ? { reasoning: { effort: c.effort } } : {}) }) });
+    let c = await this.choose(i.level ?? 'balanced'), r = await go(c);
+    // The plan-usage docs do not list `reasoning` either way: if it is refused, remember that and go on without it.
+    if (r.status === 400 && c.effort) { const e: any = await r.clone().json().catch(() => ({})); if (/reasoning|effort/i.test(`${e?.error?.param} ${e?.error?.message}`)) { await r.body?.cancel(); await this.#s.put('noEffort:' + c.model.slug, true); c = { ...c, effort: '' }; r = await go(c); } }
+    // A listed model can still be refused. One other listed model is tried, never a paid route.
+    if ((r.status === 400 || r.status === 404) && /model/i.test(String(((await r.clone().json().catch(() => ({}))) as any)?.error?.param ?? '') + String(((await r.clone().json().catch(() => ({}))) as any)?.error?.code ?? ''))) { const o = await this.choose(i.level ?? 'balanced', [c.model.slug]).catch(() => undefined); if (o) { await r.body?.cancel(); c = o; r = await go(c); } }
+    if (!r.ok || !r.body) throw await this.#error(r);
+    onModel({ model: c.model.slug, name: c.model.name, effort: c.effort });
     let out = '', buf = '', done = false; const d = new TextDecoder(), rd = r.body.getReader();
     try {
       for (;;) {
